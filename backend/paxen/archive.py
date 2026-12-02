@@ -57,6 +57,23 @@ class LocalArchive:
             return []
         return sorted(str(p.relative_to(self.root)) for p in base.rglob("*") if p.is_file())
 
+    def exists(self, key: str) -> bool:
+        return (self.root / key).is_file()
+
+    def list_dirs(self, prefix: str) -> list[str]:
+        """The folders directly under prefix, as prefixes ending in "/"."""
+        base = self.root / prefix
+        return sorted(f"{prefix.rstrip('/')}/{p.name}/" for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+
+    def delete_keys(self, keys: list[str]) -> int:
+        n = 0
+        for key in keys:
+            path = self.root / key
+            if path.is_file():
+                path.unlink()
+                n += 1
+        return n
+
 
 class S3Archive:
     def __init__(self, bucket: str, prefix: str, client=None):
@@ -94,6 +111,38 @@ class S3Archive:
             if not page.get("IsTruncated"):
                 return sorted(keys)
             token = page.get("NextContinuationToken")
+
+    def list_dirs(self, prefix: str) -> list[str]:
+        """The folders directly under prefix (relative to this archive's prefix), as prefixes ending in "/"."""
+        full = f"{self.prefix}/{prefix}" if self.prefix else prefix
+        out, token = [], None
+        while True:
+            kw = {"Bucket": self.bucket, "Prefix": full, "Delimiter": "/", **({"ContinuationToken": token} if token else {})}
+            page = self.client.list_objects_v2(**kw)
+            out += [p["Prefix"][len(self.prefix) + 1:] if self.prefix else p["Prefix"]
+                    for p in page.get("CommonPrefixes", [])]
+            if not page.get("IsTruncated"):
+                return sorted(out)
+            token = page.get("NextContinuationToken")
+
+    def exists(self, key: str) -> bool:
+        full = f"{self.prefix}/{key}" if self.prefix else key
+        try:
+            self.client.head_object(Bucket=self.bucket, Key=full)
+            return True
+        except Exception as e:
+            if getattr(e, "response", {}).get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
+
+    def delete_keys(self, keys: list[str]) -> int:
+        """Delete these keys (relative to this archive's prefix), a thousand per request."""
+        n = 0
+        for i in range(0, len(keys), 1000):
+            objs = [{"Key": f"{self.prefix}/{k}" if self.prefix else k} for k in keys[i:i + 1000]]
+            res = self.client.delete_objects(Bucket=self.bucket, Delete={"Objects": objs, "Quiet": True})
+            n += len(objs) - len(res.get("Errors", []))
+        return n
 
 
 @lru_cache(maxsize=1)

@@ -16,11 +16,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .db import ModelVersion, ObservedArrival, Prediction
 from .domain import PLACEHOLDER_VEHICLE_IDS  # noqa: F401  (re-exported: evaluate and the recorder use it from here)
+from .domain import UNRECORDED_MODES
 from .timeutil import aware, hour_band, naive_utc
 
 LEAD_BUCKETS = [(0, 120, "0-2m"), (120, 300, "2-5m"), (300, 600, "5-10m"), (600, 1200, "10-20m"), (1200, 1e9, "20m+")]
@@ -82,14 +83,8 @@ def load_samples(s: Session, source: str, since: datetime | None = None, min_qua
     wins. `methods` restricts which kinds of ground truth are used (e.g. only "trackernet").
     `stride` > 1 keeps only every stride-th prediction (by id), sampled in the database to bound memory.
     """
-    from .trackernet import bound_of
-
     q = (
-        select(Prediction.id, Prediction.polled_at, Prediction.line_id, Prediction.stop_id, Prediction.tts_s,
-               Prediction.vehicle_id,
-               Prediction.expected_arrival, Prediction.line_category, Prediction.direction, Prediction.platform,
-               Prediction.queue_rank, Prediction.gap_s, Prediction.feed_ts, Prediction.terminates,
-               ObservedArrival.arrived_at, ObservedArrival.quality, ObservedArrival.method, ObservedArrival.direction)
+        select(*[getattr(Prediction, c) for c in PRED_COLUMNS], *[getattr(ObservedArrival, c) for c in ARR_COLUMNS])
         .join(ObservedArrival, (ObservedArrival.source == Prediction.source)
               & (ObservedArrival.stop_id == Prediction.stop_id)
               & (ObservedArrival.line_id == Prediction.line_id)
@@ -97,12 +92,13 @@ def load_samples(s: Session, source: str, since: datetime | None = None, min_qua
         .where(Prediction.source == source, ObservedArrival.quality >= min_quality,
                Prediction.polled_at <= ObservedArrival.arrived_at, Prediction.tts_s <= MAX_LEAD_S,
                # Amendment 4: a shared placeholder id can't say which train arrived; "due" rows aren't predictions
-               Prediction.tts_s >= MIN_LEAD_S, Prediction.vehicle_id.notin_(sorted(PLACEHOLDER_VEHICLE_IDS)))
+               Prediction.tts_s >= MIN_LEAD_S, Prediction.vehicle_id.notin_(sorted(PLACEHOLDER_VEHICLE_IDS)),
+               or_(Prediction.mode.is_(None), Prediction.mode.notin_(sorted(UNRECORDED_MODES))))
     )
     # A vehicle id recurs many times a day at the same stop, so without an upper bound on the arrival every
     # prediction pairs with every later visit of that vehicle (tens of millions of rows a day, which ran the
     # worker out of memory). Pairs further apart than this are discarded below anyway.
-    max_gap = timedelta(seconds=MAX_LEAD_S + 900)
+    max_gap = MAX_PAIR_GAP
     if s.get_bind().dialect.name == "postgresql":
         q = q.where(ObservedArrival.arrived_at <= Prediction.polled_at + max_gap)
     if since:
@@ -113,9 +109,24 @@ def load_samples(s: Session, source: str, since: datetime | None = None, min_qua
         q = q.where(ObservedArrival.method.in_(methods))
     if stride > 1:
         q = q.where(Prediction.id % stride == 0)
+    return pair_rows(s.execute(q.execution_options(yield_per=10_000)))
+
+
+# The columns load_samples joins, in order. The history store's files have the same columns (paxen/history.py), so
+# evaluate.samples_from_store builds the same rows from them and pairs them with pair_rows below.
+PRED_COLUMNS = ("id", "polled_at", "line_id", "stop_id", "tts_s", "vehicle_id", "expected_arrival", "line_category",
+                "direction", "platform", "queue_rank", "gap_s", "feed_ts", "terminates")
+ARR_COLUMNS = ("arrived_at", "quality", "method", "direction")
+MAX_PAIR_GAP = timedelta(seconds=MAX_LEAD_S + 900)  # an arrival further than this after the prediction isn't its train
+
+
+def pair_rows(rows) -> list[Sample]:
+    """The best arrival for each prediction, from rows of PRED_COLUMNS + ARR_COLUMNS (one row per candidate pair)."""
+    from .trackernet import bound_of
+
     best: dict[int, tuple] = {}
     for (pid, polled, line, stop, tts, vehicle, exp, cat, p_dir, platform, rank_q, gap, feed_ts, terminates, arrived,
-         quality, method, o_dir) in s.execute(q.execution_options(yield_per=10_000)):
+         quality, method, o_dir) in rows:
         if method == "trackernet":
             b = bound_of(platform)
             # (at the train's terminus the platform label is arbitrary, so it isn't compared: Amendment 4)

@@ -14,7 +14,6 @@ that could matter but weren't being kept:
     lift outages            for step-free journeys (TfL /Disruptions/Lifts/v2)
     planned works           the week ahead, once a day: how planned closures compare with what happens
     station crowding        TfL's live busyness for every Tube station, every 15 minutes
-    road disruptions        raw, to the archive (bus delays), when an archive is configured
 
 Events (statuses, disruptions, lifts, planned works) are stored as runs: first seen, last seen.
 """
@@ -40,7 +39,6 @@ CENTRAL_LONDON = (51.5074, -0.1278)
 WEATHER_VARS = "temperature_2m,precipitation,snowfall,wind_gusts_10m,relative_humidity_2m,weather_code"
 CROWDING_EVERY = timedelta(minutes=15)
 PLANNED_EVERY = timedelta(hours=24)
-ROADS_EVERY = timedelta(minutes=15)
 
 
 def _key(*parts) -> str:
@@ -184,15 +182,6 @@ def record_crowding(s: Session, provider, now: datetime) -> int:
     return n
 
 
-def archive_roads(provider, now: datetime) -> str | None:
-    from .archive import archive_raw, get_archive
-
-    if get_archive() is None:
-        return None
-    _, raw, *_ = provider._get("/Road/all/Disruption", {})
-    return archive_raw(provider.name, "road_disruptions", now, raw)
-
-
 # ------------------------------------------------------------------ the worker loop
 _last: dict[str, datetime] = {}
 
@@ -212,8 +201,7 @@ def record_context(s: Session, provider, now: datetime, interval_s: int = 300) -
             ("station_disruptions", timedelta(0), lambda: record_station_disruptions(s, provider, now, gap)),
             ("lifts", timedelta(0), lambda: record_lifts(s, provider, now, gap)),
             ("planned_works", PLANNED_EVERY, lambda: record_planned(s, provider, now)),
-            ("crowding", CROWDING_EVERY, lambda: record_crowding(s, provider, now)),
-            ("roads", ROADS_EVERY, lambda: archive_roads(provider, now))]
+            ("crowding", CROWDING_EVERY, lambda: record_crowding(s, provider, now))]
     for name, every, job in jobs:
         if every and not _due(name, now, every):
             continue

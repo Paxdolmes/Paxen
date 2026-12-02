@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 
 from sqlalchemy import select
 
@@ -56,23 +57,6 @@ def recorder_tick() -> dict:
 
             out["trackernet"] = record_trackernet(s, _TRACKERNET, utcnow())
         return out
-
-
-def archive_tick() -> list[dict]:
-    """Whole-network archive of modes too big for the database (buses)."""
-    from .archive import get_archive
-    from .recorder import archive_network
-
-    provider = get_provider()
-    try:
-        archive = get_archive()
-    except Exception as e:
-        log.error("archive disabled: %s", e)
-        return []
-    if archive is None or not hasattr(provider, "mode_arrivals_raw"):
-        return []
-    with SessionLocal() as s:
-        return [archive_network(s, provider, m, utcnow()) for m in settings.archive_only_modes]
 
 
 def context_tick() -> dict:
@@ -236,7 +220,8 @@ def thin_tick() -> dict:
       2. replay the journey panel on the newly exported days (paxen/replay.py): real journey times, quick;
       3. thin old days of predictions to the sample the evaluation reads (evaluate.thin_history) and drop arrivals
          no remaining prediction can pair with (evaluate.trim_arrivals); neither changes what training reads;
-      4. with PAXEN_DB_KEEP_DAYS set, drop the database copy of old days already safely in the store;
+      4. drop the database copy of days older than PAXEN_DB_KEEP_DAYS (default 3) once safely in the store,
+         saving each day's training sample there first; remove the stored bus history; VACUUM what was freed;
       5. rebuild days thinned before the store existed from the raw archive (about 4 minutes a day), then replay
          those too;
       6. if any day was replayed, run the journey model's evaluation on the new days (journey_eval.run), so
@@ -288,10 +273,21 @@ def thin_tick() -> dict:
         out.update(thinned if isinstance(thinned, dict) else {"thin": thinned})
         out["arrivals"] = guarded("trim arrivals", lambda: trim_arrivals(s, source))
         if exported is not None:
-            from .history import drop_exported, rebuild_pending
+            from .history import (
+                drop_exported,
+                rebuild_pending,
+                remove_bus_history,
+                vacuum,
+            )
             from .trackernet import from_env
 
-            out["dropped"] = guarded("drop", lambda: drop_exported(s, source, utcnow()))
+            out["dropped"] = guarded("drop", lambda: drop_exported(s, source, utcnow(), archive=archive))
+            # buses are shown live only: the stored bus history goes (once; the archive a few days per run)
+            out["bus_history"] = guarded("remove bus history", lambda: remove_bus_history(s, source, archive))
+            freed = (isinstance(out["dropped"], dict) and out["dropped"]["days"]) or \
+                (isinstance(out["bus_history"], dict) and out["bus_history"].get("database_rows"))
+            if freed:  # let the freed space be reused, so the database stops growing
+                out["vacuum"] = guarded("vacuum", lambda: vacuum(s))
             # days thinned before the store existed: every measured Tube arrival, rebuilt from the raw archive
             out["rebuilt"] = guarded("rebuild", lambda: rebuild_pending(
                 s, source, archive, from_env(), max_days=REBUILD_DAYS_PER_RUN,
@@ -382,13 +378,8 @@ def start(loop_tasks: list) -> None:
     from .archive import get_archive
 
     try:
-        archive_ok = get_archive() is not None
+        get_archive()
     except Exception as e:
         log.error("archive misconfigured (%s): recording continues without the raw archive", e)
-        archive_ok = False
-    if settings.archive_only_modes:
-        if not archive_ok:
-            log.warning("PAXEN_ARCHIVE_ONLY_MODES=%s set but PAXEN_ARCHIVE_URL is not: skipping the bus archive",
-                        settings.archive_only_modes)
-        else:
-            loop_tasks.append(asyncio.create_task(_loop(archive_tick, settings.archive_only_interval_s, "archive")))
+    if os.getenv("PAXEN_ARCHIVE_ONLY_MODES"):
+        log.warning("PAXEN_ARCHIVE_ONLY_MODES is set but no longer used: buses are shown live only, never archived")

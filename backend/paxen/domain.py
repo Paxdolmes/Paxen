@@ -12,6 +12,11 @@ SEVERITY_ORDER = {GOOD: 0, MINOR: 1, SEVERE: 2, PART_SUSPENDED: 3, SUSPENDED: 4}
 # listings are "000"), so they can't say which arrival a prediction was about.
 PLACEHOLDER_VEHICLE_IDS = frozenset({"000", "0", "", "None", "null"})
 
+# Modes Paxen keeps no history of: buses are only ever shown live (arrivals, journey planning). Their predictions
+# are not stored, nothing is archived for them, and training leaves out any old bus rows.
+UNRECORDED_MODES = frozenset({"bus"})
+BUS_STOP_PREFIX = "490"  # TfL's bus stop codes (NaPTAN); stations are 940G… and 910G…
+
 DEFAULT_HEADWAY_MIN = {"tube": 4.0, "elizabeth-line": 5.0, "overground": 8.0, "national-rail": 10.0, "dlr": 6.0, "bus": 9.0}
 TRANSIT_MODES = set(DEFAULT_HEADWAY_MIN) | {"tram", "river-bus", "cable-car"}
 

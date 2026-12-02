@@ -15,7 +15,7 @@ from sqlalchemy import func, insert, select, text
 from sqlalchemy.orm import Session
 
 from .db import LineStatusSnapshot, ObservedArrival, Prediction, RawSnapshot, WatchedStop
-from .domain import GOOD, PLACEHOLDER_VEHICLE_IDS
+from .domain import BUS_STOP_PREFIX, GOOD, PLACEHOLDER_VEHICLE_IDS, UNRECORDED_MODES
 from .archive import archive_raw
 from .redact import redact
 from .providers.base import Provider
@@ -86,8 +86,9 @@ def queue_context(items) -> dict[int, tuple[int, int | None]]:
 
 def storable(a) -> bool:
     """Worth storing as a prediction? Not a train that's already at the platform (the arrival has happened), nor one
-    with a placeholder id shared by other trains (it could never be paired with its own arrival). Amendment 4."""
-    return not a.at_platform and a.vehicle_id not in PLACEHOLDER_VEHICLE_IDS
+    with a placeholder id shared by other trains (it could never be paired with its own arrival). Amendment 4.
+    Never a bus: buses are shown live only (domain.UNRECORDED_MODES)."""
+    return not a.at_platform and a.vehicle_id not in PLACEHOLDER_VEHICLE_IDS and a.mode not in UNRECORDED_MODES
 
 
 def record_arrivals(s: Session, provider: Provider, stop_id: str, now: datetime, cats: dict[str, str],
@@ -515,7 +516,9 @@ def record_once(s: Session, provider: Provider, now: datetime, extra_stops: list
     if network:
         covered = set(s.scalars(select(Prediction.stop_id).where(
             Prediction.polled_at == naive_utc(now), Prediction.source == provider.name)).all())
-    stops = sorted((set(active_stops(s, now)) | set(extra_stops or [])) - covered)
+    # Bus stops aren't polled: buses are shown live only (their arrivals come straight from TfL when asked for).
+    stops = sorted(st for st in (set(active_stops(s, now)) | set(extra_stops or [])) - covered
+                   if not st.startswith(BUS_STOP_PREFIX))
     # Stops on a network-polled mode that simply had no trains this cycle don't need their own poll.
     prefixes = tuple(p for m in modes or [] for p in NAPTAN_PREFIX_BY_MODE.get(m, ()))
     if network and prefixes:
