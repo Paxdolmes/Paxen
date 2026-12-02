@@ -189,11 +189,39 @@ def export_pending(s: Session, source: str, now: datetime, archive, max_days: in
     return out
 
 
+# The database holds only the last few days: Railway's Hobby disk is 5 GB, and every older day is in the history store,
+# which training reads (evaluate.training_days). Two full days are needed live (arrival inference, Darwin matching);
+# the third gives the 2-hourly run time to export and thin a day before it goes.
+DB_KEEP_DAYS = 3
+
+
+def db_keep_days() -> int:
+    """PAXEN_DB_KEEP_DAYS, or DB_KEEP_DAYS when unset or 0 (0 used to mean "keep everything": the disk can't)."""
+    return int(os.getenv("PAXEN_DB_KEEP_DAYS", "0") or 0) or DB_KEEP_DAYS
+
+
+def save_training_sample(s: Session, source: str, day: str, archive) -> int | None:
+    """Before a day leaves the database: its predictions as they are now (thinned to the sample training reads) go
+    to the store as predictions_sample, checked by reading them back. Never overwritten. None if already there."""
+    import pyarrow.parquet as pq
+
+    key = key_for(source, "predictions_sample", day)
+    if archive.exists(key):
+        return None
+    data, rows = export_table(s, Prediction, Prediction.polled_at, source, day)
+    if not rows:  # nothing left in the database: training reads the full day from the store instead
+        return 0
+    archive.put_bytes(key, data)
+    if pq.read_table(io.BytesIO(archive.get_bytes(key))).num_rows != rows:
+        raise RuntimeError(f"{key}: the copy in the store doesn't read back")
+    return rows
+
+
 def drop_exported(s: Session, source: str, now: datetime, keep_days: int | None = None,
-                  pause_s: float = DROP_PAUSE_S) -> dict:
-    """Free the database: drop the database copy of days older than PAXEN_DB_KEEP_DAYS whose every table is safely
-    in the store. Unset or 0: nothing is dropped."""
-    keep = keep_days if keep_days is not None else int(os.getenv("PAXEN_DB_KEEP_DAYS", "0") or 0)
+                  pause_s: float = DROP_PAUSE_S, archive=None) -> dict:
+    """Free the database: drop the database copy of days older than db_keep_days() whose every table is safely in
+    the store. With an archive, each day's training sample is saved to the store first (save_training_sample)."""
+    keep = keep_days if keep_days is not None else db_keep_days()
     out: dict = {"days": [], "deleted": 0}
     if keep <= 0:
         return out
@@ -205,6 +233,8 @@ def drop_exported(s: Session, source: str, now: datetime, keep_days: int | None 
         recs = s.scalars(select(ExportedDay).where(ExportedDay.source == source, ExportedDay.day == day)).all()
         if all(r.dropped for r in recs):
             continue
+        if archive is not None:
+            save_training_sample(s, source, day, archive)
         a, b = _day_bounds(day)
         for model, dated in TABLES.values():
             t = a
@@ -223,6 +253,85 @@ def drop_exported(s: Session, source: str, now: datetime, keep_days: int | None 
     return out
 
 
+def vacuum(s: Session, tables: tuple[str, ...] = ("predictions", "observed_arrivals", "station_crowding")) -> dict:
+    """After big deletes: VACUUM marks the freed space for reuse (so the database stops growing) and gives back the
+    empty pages at the end of each table. Postgres only; it doesn't block the recorder."""
+    if s.get_bind().dialect.name != "postgresql":
+        return {}
+    from sqlalchemy import text
+
+    out = {}
+    with s.get_bind().connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+        for t in tables:
+            t0 = time.monotonic()
+            c.execute(text(f"VACUUM (ANALYZE) {t}"))
+            out[t] = round(time.monotonic() - t0)
+    return out
+
+
+# ------------------------------------------------------------------ bus history (removed: buses are live only)
+BUS_HISTORY = "bus_history"  # AppSecret: progress of removing the stored bus history
+BUS_ARCHIVE_NAMES = ("mode-bus-", "road_disruptions-")  # raw archive objects that only ever held bus data
+PURGE_DAYS_PER_RUN = 10
+
+
+def remove_bus_history(s: Session, source: str, archive=None, pause_s: float = DROP_PAUSE_S,
+                       max_days: int = PURGE_DAYS_PER_RUN) -> dict:
+    """Buses are shown live and nothing else (domain.UNRECORDED_MODES). Deletes, once, the bus predictions and
+    arrivals left in the database, then works through the raw archive a few days per run deleting the objects that
+    only ever held bus data (the whole-network bus polls and road disruptions). Progress is kept in BUS_HISTORY."""
+    from sqlalchemy import or_
+
+    from .db import AppSecret
+    from .domain import BUS_STOP_PREFIX, UNRECORDED_MODES
+
+    row = s.get(AppSecret, BUS_HISTORY)
+    state = json.loads(row.value) if row else {}
+    out: dict = {}
+    if not state.get("database_done"):
+        lines = set(s.scalars(select(Prediction.line_id).where(Prediction.source == source,
+                                                                Prediction.mode.in_(sorted(UNRECORDED_MODES)))
+                              .distinct()).all())
+        deleted = 0
+        for model, dated, cond in (
+                (Prediction, Prediction.polled_at, Prediction.mode.in_(sorted(UNRECORDED_MODES))),
+                (ObservedArrival, ObservedArrival.arrived_at,
+                 or_(ObservedArrival.stop_id.startswith(BUS_STOP_PREFIX), ObservedArrival.line_id.in_(sorted(lines))))):
+            lo, hi = s.execute(select(func.min(dated), func.max(dated)).where(*_of_source(model, source), cond)).one()
+            t = lo
+            while t is not None and t <= hi:  # a slice at a time, so the write-ahead log stays small
+                u = t + DROP_SLICE
+                res = s.execute(delete(model).where(*_of_source(model, source), cond, dated >= t, dated < u))
+                s.commit()
+                deleted += res.rowcount or 0
+                t = u
+                if pause_s and res.rowcount:
+                    time.sleep(pause_s)
+        state.update(database_done=True, database_rows=deleted)
+        out["database_rows"] = deleted
+    if archive is not None and not state.get("archive_done"):
+        days = sorted(k.rstrip("/").rsplit("/", 1)[-1] for k in archive.list_dirs(f"raw/{source}/"))
+        todo = [d for d in days if d > state.get("archive_through", "")][:max_days]
+        removed = 0
+        for d in todo:
+            keys = [k for k in archive.list_keys(f"raw/{source}/{d}/")
+                    if k.rsplit("/", 1)[-1].startswith(BUS_ARCHIVE_NAMES)]
+            removed += archive.delete_keys(keys) if keys else 0
+            state["archive_through"] = d
+        state["archive_objects"] = state.get("archive_objects", 0) + removed
+        if len(todo) < max_days:
+            state["archive_done"] = True
+        out.update(archive_days=todo, archive_objects=removed)
+    if out:
+        value = json.dumps(state)
+        if row is None:
+            s.add(AppSecret(name=BUS_HISTORY, value=value))
+        else:
+            row.value = value
+        s.commit()
+    return out
+
+
 def read_day(archive, source: str, table: str, day: str, columns: list[str] | None = None,
              cache_dir: str | None = None):
     """One day of one table from the store, as a pyarrow Table. Files are cached locally (they never change)."""
@@ -236,6 +345,24 @@ def read_day(archive, source: str, table: str, day: str, columns: list[str] | No
         tmp.write_bytes(archive.get_bytes(key))
         tmp.replace(cache)
     return pq.read_table(cache, columns=columns)
+
+
+def read_day_sampled(archive, source: str, table: str, day: str, columns: list[str], stride_of):
+    """A whole (big) day file, streamed and not cached, keeping only rows whose id is divisible by the stride
+    stride_of(row count) gives: a full day of predictions is ~13 million rows, of which training reads a sample."""
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    f = pq.ParquetFile(io.BytesIO(archive.get_bytes(key_for(source, table, day))))
+    stride = max(1, int(stride_of(f.metadata.num_rows)))
+    parts = []
+    for batch in f.iter_batches(batch_size=200_000, columns=list(dict.fromkeys(["id", *columns]))):
+        if stride > 1:
+            batch = batch.filter(pa.array(batch.column("id").to_numpy() % stride == 0))
+        parts.append(batch)
+    return pa.Table.from_batches(parts) if parts else pa.table({c: [] for c in columns}), stride
 
 
 # ------------------------------------------------------------------ rebuilding thinned days from the raw archive

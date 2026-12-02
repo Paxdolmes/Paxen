@@ -234,3 +234,25 @@ is served, and if none does, Paxen shows TfL's numbers.
 - The fitted trees are stored as plain data and evaluated without scikit-learn (`paxen/trees.py`); tests check the
   served numbers equal the evaluated ones exactly.
 
+
+---
+
+## Storage note (2 December 2026; not a change to the protocol)
+
+Railway's Hobby disk is 5 GB, so the database now keeps only the last 3 days (`PAXEN_DB_KEEP_DAYS`). Every older day
+is already in the history store (`backend/paxen/history.py`), and before a day leaves the database its predictions,
+thinned to the 1-in-stride sample `load_daily` reads, are saved there too (`predictions_sample`).
+
+- **`load_daily` reads those days from the store.** `evaluate.samples_from_store` builds the same rows from the
+  store's files as the database join in `load_samples`, and both are paired by the same function
+  (`forecast.pair_rows`). This includes arrivals up to `MAX_LEAD_S` + 15 minutes into the next day. The same stride
+  (`day_samples`) and the same seeded per-day sample are used.
+- **Tests check the result.** `tests/test_storage_policy.py` checks that the pairs returned before and after a day
+  leaves the database are identical: with all ground truth and with measured only, with days really thinned to 1 in
+  stride, and also when the store only has the whole day.
+- **The protocol is unchanged.** The test days are the most recent ones, and each trains on every earlier day. The
+  only difference is that earlier days are no longer limited by what the database holds: up to the most recent 60
+  days are read (`PAXEN_TRAIN_MAX_DAYS`), as with the database's old 60-day retention.
+- **Buses are left out.** From the same day, buses are shown live only and no longer recorded
+  (`domain.UNRECORDED_MODES`), and `load_samples` leaves out any old bus rows. This changes no result: promotion
+  reads measured (Trackernet) Tube arrivals and rail is measured by Darwin, so buses were never in either.

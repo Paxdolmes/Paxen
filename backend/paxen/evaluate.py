@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import statistics
 import sys
 from collections import defaultdict
@@ -265,20 +266,117 @@ def day_stride(s: Session, source: str, start: datetime, end: datetime) -> int:
     return _thinned_stride(s, source, start, end) or presample_stride(_day_count(s, source, start, end))
 
 
-def load_daily(s: Session, source: str, methods: tuple[str, ...] | None, seed: int = 0) -> list[Sample]:
-    """Load history one London day at a time, keeping at most MAX_PER_DAY pairs per day (same seed, same sample).
+# Training reads this many of the most recent days (the database used to keep 60 days of predictions). Days the
+# database no longer holds are read from the history store (paxen/history.py), so the database can stay small.
+TRAIN_MAX_DAYS = int(os.getenv("PAXEN_TRAIN_MAX_DAYS", "60") or 60)
 
-    Busy days are thinned in the database first (every n-th prediction by id), so memory stays bounded however
-    much the recorder stores: a full day of the whole Tube network is ~13 million predictions."""
-    import random
+
+def training_days(s: Session, source: str, archive=None) -> list[tuple[datetime, datetime, str]]:
+    """The London days training reads, oldest first: (start, end, "db" or "store"). A day comes from the store
+    once its database copy has been dropped (history.drop_exported); every other day comes from the database."""
+    from .db import ExportedDay
 
     lo, hi = s.execute(select(func.min(Prediction.polled_at), func.max(Prediction.polled_at))
                        .where(Prediction.source == source)).one()
-    if not lo:
-        return []
+    days: dict[str, tuple[datetime, datetime, str]] = {}
+    if archive is not None:
+        have: dict[str, list[bool]] = {}
+        for d, t, dropped in s.execute(select(ExportedDay.day, ExportedDay.table, ExportedDay.dropped)
+                                       .where(ExportedDay.source == source,
+                                              ExportedDay.table.in_(("predictions", "observed_arrivals")))):
+            have.setdefault(d, []).append(bool(dropped))
+        for d, flags in have.items():
+            if len(flags) == 2 and all(flags):
+                start = datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=LONDON)
+                days[d] = (start, (start + timedelta(days=1, hours=2)).replace(hour=0), "store")
+    if lo:
+        for day, nxt in day_windows(lo, hi):
+            days.setdefault(str(day.date()), (day, nxt, "db"))
+    return [days[d] for d in sorted(days)][-TRAIN_MAX_DAYS:]
+
+
+def samples_from_store(s: Session, archive, source: str, start: datetime, end: datetime,
+                       methods: tuple[str, ...] | None, min_quality: float = 0.3) -> list[Sample]:
+    """load_samples for a day whose database copy is gone: the same pairs, from the history store's files. Reads the
+    day's training sample (predictions_sample, written when the day left the database) or, failing that, the whole
+    day's predictions filtered to the same 1-in-stride sample, and the arrivals up to MAX_PAIR_GAP past the day."""
+    from .domain import UNRECORDED_MODES
+    from .forecast import ARR_COLUMNS, MAX_PAIR_GAP, PRED_COLUMNS, pair_rows
+    from .history import read_day, read_day_sampled
+
+    day = str(start.date())
+    rec = s.get(DaySample, (source, day))
+    try:
+        preds = read_day(archive, source, "predictions_sample", day, columns=[*PRED_COLUMNS, "mode"])
+        stride = rec.stride if rec else presample_stride(preds.num_rows)
+    except Exception:  # noqa: BLE001  (no sample file, locally or in R2: the whole day, sampled as it streams in)
+        preds, stride = read_day_sampled(archive, source, "predictions", day, [*PRED_COLUMNS, "mode"],
+                                         lambda n: rec.stride if rec else presample_stride(n))
+    until = naive_utc(end)
+    arr_cols = ["stop_id", "line_id", "vehicle_id", *ARR_COLUMNS]
+    by_vehicle: dict[tuple, list[tuple]] = defaultdict(list)
+    nxt = str(end.astimezone(LONDON).date())
+    for d in (day, nxt):
+        try:
+            arrivals = read_day(archive, source, "observed_arrivals", d, columns=arr_cols).to_pylist()
+        except Exception:  # the next day isn't in the store yet: its first hour is still in the database
+            if d == day:
+                raise
+            arrivals = [dict(zip(arr_cols, r)) for r in s.execute(
+                select(*[getattr(ObservedArrival, c) for c in arr_cols]).where(
+                    ObservedArrival.source == source, ObservedArrival.arrived_at >= until,
+                    ObservedArrival.arrived_at < until + MAX_PAIR_GAP))]
+        for a in arrivals:
+            if a["quality"] is None or a["quality"] < min_quality or (methods and a["method"] not in methods):
+                continue
+            if a["arrived_at"] >= until + MAX_PAIR_GAP:
+                continue
+            by_vehicle[(a["stop_id"], a["line_id"], a["vehicle_id"])].append(tuple(a[c] for c in ARR_COLUMNS))
+
+    def rows():
+        for p in preds.to_pylist():
+            if stride > 1 and p["id"] % stride:
+                continue
+            if p["mode"] in UNRECORDED_MODES or p["vehicle_id"] in PLACEHOLDER_VEHICLE_IDS:
+                continue
+            if not (MIN_LEAD_S <= p["tts_s"] <= MAX_LEAD_S) or not (naive_utc(start) <= p["polled_at"] < until):
+                continue
+            head = tuple(p[c] for c in PRED_COLUMNS)
+            for arr in by_vehicle.get((p["stop_id"], p["line_id"], p["vehicle_id"]), ()):
+                if p["polled_at"] <= arr[0] <= p["polled_at"] + MAX_PAIR_GAP:
+                    yield head + arr
+
+    return pair_rows(rows())
+
+
+def load_daily(s: Session, source: str, methods: tuple[str, ...] | None, seed: int = 0,
+               archive="default") -> list[Sample]:
+    """Load history one London day at a time, keeping at most MAX_PER_DAY pairs per day (same seed, same sample).
+
+    Busy days are thinned in the database first (every n-th prediction by id), so memory stays bounded however
+    much the recorder stores: a full day of the whole Tube network is ~13 million predictions. Days no longer in
+    the database are read from the history store, with the same sample (training_days, samples_from_store)."""
+    import random
+
+    if archive == "default":
+        from .archive import get_archive
+
+        try:
+            archive = get_archive()
+        except Exception as e:  # noqa: BLE001  (a misconfigured store mustn't stop training)
+            log.warning("history store unavailable (%s): training on the database's days only", e)
+            archive = None
     out: list[Sample] = []
-    for day, nxt in day_windows(lo, hi):
-        batch = load_samples(s, source, since=day, until=nxt, methods=methods, stride=day_stride(s, source, day, nxt))
+    for day, nxt, where in training_days(s, source, archive):
+        if where == "store":
+            try:
+                batch = samples_from_store(s, archive, source, day, nxt, methods)
+            except Exception as e:  # noqa: BLE001  (one unreadable day mustn't stop training)
+                log.warning("couldn't read %s from the history store (%s): left out", day.date(), e)
+                continue
+        else:
+            batch = load_samples(s, source, since=day, until=nxt, methods=methods,
+                                 stride=day_stride(s, source, day, nxt))
         if len(batch) > MAX_PER_DAY:
             batch = random.Random(f"{seed}-{day.date()}").sample(batch, MAX_PER_DAY)
         out += batch
