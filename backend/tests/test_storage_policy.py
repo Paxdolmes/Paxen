@@ -181,3 +181,33 @@ def test_the_stored_bus_history_is_removed_once(session, tmp_path):
     assert state["database_done"] and state["archive_done"] and state["archive_objects"] == 3
     assert history.remove_bus_history(session, "tfl", archive, pause_s=0) == {}  # finished: nothing more to do
     assert session.query(ExportedDay).count() == 0  # (nothing else touched)
+
+
+# ------------------------------------------------------------------ a nearly full disk (Postgres only)
+def test_tables_holding_only_safe_old_days_are_emptied_in_one_go(session, three_days):
+    """Recovering a full disk: everything left in the database is old and safely stored, so the tables are emptied
+    with TRUNCATE (instant, almost no write-ahead log) after the training samples are saved; training still reads
+    exactly the same samples."""
+    if session.get_bind().dialect.name != "postgresql":
+        pytest.skip("TRUNCATE is used on Postgres only")
+    archive = three_days
+    before = evaluate.load_daily(session, "tfl", None, archive=archive)
+    later = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)  # every recorded day is now older than 3 days
+    out = history.drop_exported(session, "tfl", later, keep_days=3, archive=archive)
+    # predictions: all old and stored, so emptied at once. Arrivals: the last day's late train arrived at 00:06 on
+    # a day not in the store yet, so that table is cleared day by day instead and the late arrival stays.
+    assert out["emptied"] == ["predictions"]
+    assert out["days"] == ["2026-11-09", "2026-11-10", "2026-11-11"] and out["deleted"] > 0
+    assert session.query(Prediction).count() == 0
+    assert [a.vehicle_id for a in session.query(ObservedArrival)] == ["late"]
+    assert key(evaluate.load_daily(session, "tfl", None, archive=archive)) == key(before)
+    assert history.vacuum(session)  # paced VACUUM runs (autocommit) without error
+
+
+def test_a_table_with_any_recent_or_unsafe_row_is_not_emptied(session, three_days):
+    if session.get_bind().dialect.name != "postgresql":
+        pytest.skip("TRUNCATE is used on Postgres only")
+    a_day(session, datetime(2026, 11, 12, 6, 0, tzinfo=timezone.utc), n=3)  # today: not in the store yet
+    out = history.drop_exported(session, "tfl", NOW, keep_days=1, pause_s=0, archive=three_days)
+    assert out["emptied"] == [] and out["days"] == ["2026-11-09", "2026-11-10"]
+    assert session.query(Prediction).filter(Prediction.polled_at >= datetime(2026, 11, 11)).count() > 0

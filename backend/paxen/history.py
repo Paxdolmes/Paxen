@@ -220,23 +220,32 @@ def save_training_sample(s: Session, source: str, day: str, archive) -> int | No
 def drop_exported(s: Session, source: str, now: datetime, keep_days: int | None = None,
                   pause_s: float = DROP_PAUSE_S, archive=None) -> dict:
     """Free the database: drop the database copy of days older than db_keep_days() whose every table is safely in
-    the store. With an archive, each day's training sample is saved to the store first (save_training_sample)."""
+    the store. With an archive, each day's training sample is saved to the store first (save_training_sample).
+    On Postgres, a table holding nothing but such days is emptied in one go (empty_if_all_safe)."""
     keep = keep_days if keep_days is not None else db_keep_days()
     out: dict = {"days": [], "deleted": 0}
     if keep <= 0:
         return out
     cutoff = aware(now).astimezone(LONDON).date() - timedelta(days=keep)
     safe = exported_days(s, source)
+    todo = []
     for day in sorted(safe):
         if datetime.strptime(day, "%Y-%m-%d").date() >= cutoff:
             break
         recs = s.scalars(select(ExportedDay).where(ExportedDay.source == source, ExportedDay.day == day)).all()
-        if all(r.dropped for r in recs):
-            continue
-        if archive is not None:
+        if not all(r.dropped for r in recs):
+            todo.append((day, recs))
+    if not todo:
+        return out
+    if archive is not None:  # every day's training sample is safe before anything is deleted
+        for day, _ in todo:
             save_training_sample(s, source, day, archive)
+    out["emptied"] = empty_if_all_safe(s, source, safe, cutoff)
+    for day, recs in todo:
         a, b = _day_bounds(day)
-        for model, dated in TABLES.values():
+        for name, (model, dated) in TABLES.items():
+            if name in out["emptied"]:
+                continue
             t = a
             while t < b:  # a slice at a time, so the write-ahead log (on the same disk) stays small
                 u = min(t + DROP_SLICE, b)
@@ -244,13 +253,43 @@ def drop_exported(s: Session, source: str, now: datetime, keep_days: int | None 
                 s.commit()
                 out["deleted"] += res.rowcount or 0
                 t = u
-                if pause_s:
+                if pause_s and res.rowcount:
                     time.sleep(pause_s)
         for r in recs:
             r.dropped = True
         s.commit()
         out["days"].append(day)
     return out
+
+
+def empty_if_all_safe(s: Session, source: str, safe: set[str], cutoff) -> list[str]:
+    """Postgres: TRUNCATE each history table whose every row is from a day before `cutoff` that is safely in the
+    store, and nothing else (no other source). Deleting gigabytes row by row, then vacuuming them, writes about as
+    much again to the write-ahead log, on the same nearly full disk; TRUNCATE frees the space at once and writes
+    almost nothing. Checked under an exclusive lock, so no row can arrive between the check and the TRUNCATE.
+    Returns the tables emptied."""
+    if s.get_bind().dialect.name != "postgresql":
+        return []
+    from sqlalchemy import text
+
+    first_kept = _day_bounds(str(cutoff))[0]
+    emptied = []
+    for name, (model, dated) in TABLES.items():
+        s.execute(text(f"LOCK TABLE {model.__tablename__} IN ACCESS EXCLUSIVE MODE"))
+        lo, hi = s.execute(select(func.min(dated), func.max(dated))).one()
+        others = hasattr(model, "source") and s.scalar(
+            select(func.count()).select_from(model).where(model.source != source)) or 0
+        ok = lo is not None and hi < first_kept and not others
+        day = aware(lo).astimezone(LONDON).date() if ok else None
+        last = aware(hi).astimezone(LONDON).date() if ok else None
+        while ok and day <= last:  # every day from the first row to the last is in the store
+            ok = str(day) in safe
+            day += timedelta(days=1)
+        if ok:
+            s.execute(text(f"TRUNCATE {model.__tablename__}"))
+            emptied.append(name)
+        s.commit()  # (ends the lock either way)
+    return emptied
 
 
 def vacuum(s: Session, tables: tuple[str, ...] = ("predictions", "observed_arrivals", "station_crowding")) -> dict:
@@ -262,6 +301,12 @@ def vacuum(s: Session, tables: tuple[str, ...] = ("predictions", "observed_arriv
 
     out = {}
     with s.get_bind().connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+        # Paced (as autovacuum is): vacuuming a big table flat out can write gigabytes of write-ahead log within one
+        # checkpoint, on the same disk as the database.
+        # At most ~100 changed pages a second (~0.8 MB/s): a 3 GB table takes about an hour, writing ~250 MB per
+        # 5-minute checkpoint, which the disk can always hold.
+        c.execute(text("SET vacuum_cost_delay = '50ms'"))
+        c.execute(text("SET vacuum_cost_limit = 100"))
         for t in tables:
             t0 = time.monotonic()
             c.execute(text(f"VACUUM (ANALYZE) {t}"))
