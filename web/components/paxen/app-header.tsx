@@ -19,9 +19,9 @@ export function Wordmark({ className, size = 22 }: { className?: string; size?: 
   )
 }
 
-export function AppHeader({ demo, simulated }: { demo: boolean; simulated: boolean }) {
+export function AppHeader({ demo, simulated, className }: { demo: boolean; simulated: boolean; className?: string }) {
   return (
-    <header className="sticky top-0 z-20 bg-px-canvas/90 pt-safe backdrop-blur-md">
+    <header className={cn('sticky top-0 z-20 bg-px-canvas/90 pt-safe backdrop-blur-md', className)}>
       <div className="flex h-14 items-center justify-between gap-3 px-5">
         <Wordmark />
         <span className="sr-only">Paxen</span>

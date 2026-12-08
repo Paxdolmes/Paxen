@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils'
 import { textStyle } from './primitives/text'
 import type { Tab } from './use-nav'
 
-const items: { tab: Tab; label: string; icon: LucideIcon }[] = [
+export const NAV_ITEMS: { tab: Tab; label: string; icon: LucideIcon }[] = [
   { tab: 'today', label: 'Today', icon: Sun },
   { tab: 'routes', label: 'Routes', icon: Route },
   { tab: 'network', label: 'Network', icon: Activity },
@@ -17,10 +17,10 @@ export function TabBar({ active, unread, onSelect }: { active: Tab; unread: numb
   return (
     <nav
       aria-label="Main"
-      className="fixed inset-x-0 bottom-0 z-30 mx-auto w-full max-w-[430px] bg-px-surface/95 pb-safe shadow-px-bar backdrop-blur-md"
+      className="fixed inset-x-0 bottom-0 z-30 mx-auto w-full max-w-[430px] bg-px-surface/95 pb-safe shadow-px-bar backdrop-blur-md lg:hidden"
     >
       <ul className="flex h-16 items-stretch">
-        {items.map(({ tab, label, icon: Icon }) => {
+        {NAV_ITEMS.map(({ tab, label, icon: Icon }) => {
           const selected = tab === active
           const badge = tab === 'alerts' && unread > 0
           return (
