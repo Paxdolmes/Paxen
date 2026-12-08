@@ -142,8 +142,8 @@ export function LiveTripScreen({ active, onClose }: { active: ActiveTrip; onClos
   const ended = trip && trip.status !== 'active'
 
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-[430px] flex-col bg-px-canvas">
-      <header className="flex items-center gap-3 px-4 pb-2 pt-safe">
+    <div className="mx-auto flex min-h-dvh w-full max-w-[430px] flex-col bg-px-canvas lg:grid lg:max-w-[1440px] lg:grid-cols-[minmax(0,1fr)_440px] lg:grid-rows-[auto_minmax(0,1fr)]">
+      <header className="flex items-center gap-3 px-4 pb-2 pt-safe lg:col-span-2 lg:px-8 lg:pb-4 lg:pt-4">
         <button
           type="button"
           onClick={onClose}
@@ -162,7 +162,7 @@ export function LiveTripScreen({ active, onClose }: { active: ActiveTrip; onClos
         </div>
       </header>
 
-      <div className="relative h-[42dvh] min-h-64 w-full overflow-hidden border-y border-px-border">
+      <div className="relative h-[42dvh] min-h-64 w-full overflow-hidden border-y border-px-border lg:sticky lg:top-0 lg:h-[calc(100dvh-88px)] lg:border-r">
         {trip ? (
           <TripMap trip={trip} position={position} follow={follow && !!position} />
         ) : (
@@ -188,7 +188,7 @@ export function LiveTripScreen({ active, onClose }: { active: ActiveTrip; onClos
         )}
       </div>
 
-      <div className="flex flex-1 flex-col gap-4 px-5 pb-10 pt-4" aria-live="polite">
+      <div className="flex flex-1 flex-col gap-4 px-5 pb-10 pt-4 lg:border-t lg:border-px-border lg:px-8 lg:pt-6" aria-live="polite">
         {error && !trip ? (
           <Text variant="callout" tone="attention">
             Couldn&apos;t load your trip. Check your connection; we&apos;ll keep trying.
